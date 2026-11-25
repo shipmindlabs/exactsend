@@ -27,6 +27,9 @@ export type {
   ApprovalDeskOptions,
   ApprovalErrorCode,
   ApprovalRequest,
+  BatchApproval,
+  BatchApprovalRequest,
+  BatchItem,
   Principal,
   PrincipalKind,
 } from './approve.ts';

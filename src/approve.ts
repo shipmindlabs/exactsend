@@ -7,17 +7,22 @@ export type ApprovalErrorCode =
   | 'agent-approver'
   | 'self-approval'
   | 'role-not-allowed'
-  | 'stale-digest';
+  | 'stale-digest'
+  | 'invalid-batch'
+  | 'batch-too-large'
+  | 'mixed-action-types';
 
 export class ApprovalError extends Error {
   readonly code: ApprovalErrorCode;
   readonly path: string;
+  readonly detail: string;
 
   constructor(code: ApprovalErrorCode, path: string, detail: string) {
     super(`${path}: ${detail}`);
     this.name = 'ApprovalError';
     this.code = code;
     this.path = path;
+    this.detail = detail;
   }
 }
 
@@ -43,6 +48,24 @@ export interface Approval {
   readonly approver: string;
   readonly decidedAt: number;
   readonly expiresAt: number;
+  readonly batchId: string | null;
+}
+
+export interface BatchItem {
+  readonly proposalId: string;
+  readonly revision: number;
+  readonly digest: string;
+}
+
+export interface BatchApprovalRequest {
+  readonly items: readonly BatchItem[];
+  readonly approver: Principal;
+}
+
+export interface BatchApproval {
+  readonly batchId: string;
+  readonly type: string;
+  readonly approvals: readonly Approval[];
 }
 
 export interface ApprovalDeskOptions {
@@ -65,9 +88,59 @@ export class ApprovalDesk {
   }
 
   approve(request: ApprovalRequest): Approval {
-    const proposal = this.#proposals.get(request.proposalId);
-    const revision = findRevision(proposal, request.revision);
+    return this.#decide(request, checkApprover(request.approver), null, this.#now());
+  }
+
+  // One approval per listed item under a shared batchId, with every single-item rule applied to
+  // each item. The items are the ones listed: there is no selector, no filter and no 'all', so a
+  // proposal made after the batch was decided is not covered by it.
+  approveBatch(request: BatchApprovalRequest): BatchApproval {
+    const items = checkItems(request.items);
     const approver = checkApprover(request.approver);
+    const type = this.#proposals.get(items[0]!.proposalId).type;
+    const maxBatch = this.#registry.policyFor(type).maxBatch;
+
+    if (items.length > maxBatch) {
+      throw new ApprovalError(
+        'batch-too-large',
+        '$.items',
+        `${String(items.length)} items is more than the ${String(maxBatch)} ${type} approves at once`,
+      );
+    }
+    for (const [index, item] of items.entries()) {
+      const itemType = this.#proposals.get(item.proposalId).type;
+      if (itemType !== type) {
+        throw new ApprovalError(
+          'mixed-action-types',
+          `$.items[${String(index)}].proposalId`,
+          `a batch of ${type} cannot also approve ${itemType}, which carries its own policy`,
+        );
+      }
+    }
+
+    // One clock reading and one id for the whole batch, and nothing is handed back until every
+    // item passed, so a refused item leaves no part of the batch decided.
+    const batchId = crypto.randomUUID();
+    const decidedAt = this.#now();
+    const approvals: Approval[] = [];
+    for (const [index, item] of items.entries()) {
+      try {
+        approvals.push(this.#decide(item, approver, batchId, decidedAt));
+      } catch (error) {
+        throw error instanceof ApprovalError ? atItem(error, index) : error;
+      }
+    }
+    return Object.freeze({ batchId, type, approvals: Object.freeze(approvals) });
+  }
+
+  #decide(
+    item: BatchItem,
+    approver: Principal,
+    batchId: string | null,
+    decidedAt: number,
+  ): Approval {
+    const proposal = this.#proposals.get(item.proposalId);
+    const revision = findRevision(proposal, item.revision);
     const policy = this.#registry.policyFor(proposal.type);
 
     if (approver.kind === 'agent') {
@@ -91,7 +164,7 @@ export class ApprovalDesk {
         `none of these roles approves ${proposal.type}`,
       );
     }
-    if (request.digest !== revision.digest) {
+    if (item.digest !== revision.digest) {
       throw new ApprovalError(
         'stale-digest',
         '$.digest',
@@ -99,7 +172,6 @@ export class ApprovalDesk {
       );
     }
 
-    const decidedAt = this.#now();
     return Object.freeze({
       proposalId: proposal.id,
       revision: revision.number,
@@ -107,8 +179,17 @@ export class ApprovalDesk {
       approver: approver.id,
       decidedAt,
       expiresAt: decidedAt + policy.ttlMs,
+      batchId,
     });
   }
+}
+
+// A refused item refuses the batch, and the refusal names which item it was while keeping the
+// code the single-item rule gave it.
+function atItem(error: ApprovalError, index: number): ApprovalError {
+  const base = `$.items[${String(index)}]`;
+  const path = error.path.startsWith('$.') ? `${base}${error.path.slice(1)}` : base;
+  return new ApprovalError(error.code, path, error.detail);
 }
 
 function findRevision(proposal: Proposal, number: number): Revision {
@@ -122,6 +203,61 @@ function findRevision(proposal: Proposal, number: number): Revision {
     `${proposal.id}#${String(number)}`,
     'this proposal has no revision with that number',
   );
+}
+
+function checkItems(value: unknown): readonly BatchItem[] {
+  if (!Array.isArray(value)) {
+    throw new ApprovalError(
+      'invalid-batch',
+      '$.items',
+      'items must be an array naming each proposal, revision and digest to approve',
+    );
+  }
+  const list = value as unknown[];
+  if (list.length === 0) {
+    throw new ApprovalError('invalid-batch', '$.items', 'a batch approves at least one item');
+  }
+  const copies: BatchItem[] = [];
+  let index = 0;
+  for (const entry of list) {
+    const path = `$.items[${String(index)}]`;
+    if (typeof entry !== 'object' || entry === null) {
+      throw new ApprovalError(
+        'invalid-batch',
+        path,
+        'an item must be an object holding proposalId, revision and digest',
+      );
+    }
+    const record = entry as Record<string, unknown>;
+    const proposalId = record.proposalId;
+    const revision = record.revision;
+    const digest = record.digest;
+
+    if (typeof proposalId !== 'string' || proposalId.length === 0) {
+      throw new ApprovalError(
+        'invalid-batch',
+        `${path}.proposalId`,
+        'proposalId must be a non-empty string naming one proposal',
+      );
+    }
+    if (!Number.isSafeInteger(revision) || (revision as number) < 1) {
+      throw new ApprovalError(
+        'invalid-batch',
+        `${path}.revision`,
+        'revision must be the number of the revision that was reviewed',
+      );
+    }
+    if (typeof digest !== 'string' || digest.length === 0) {
+      throw new ApprovalError(
+        'invalid-batch',
+        `${path}.digest`,
+        'digest must be the digest of that revision',
+      );
+    }
+    copies.push(Object.freeze({ proposalId, revision: revision as number, digest }));
+    index += 1;
+  }
+  return Object.freeze(copies);
 }
 
 function checkApprover(value: unknown): Principal {

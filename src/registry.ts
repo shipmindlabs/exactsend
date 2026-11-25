@@ -1,5 +1,7 @@
 const NAME_PATTERN = /^[a-z][a-z0-9]*(?:[.\-_][a-z0-9]+)*$/;
 
+const DEFAULT_MAX_BATCH = 10;
+
 export type RegistryErrorCode =
   | 'duplicate-action-type'
   | 'invalid-action-type'
@@ -35,7 +37,7 @@ export interface ActionTypeSpec {
   ttlMs: number;
   maxWindowMs: number;
   approverRoles: readonly string[];
-  maxBatch: number;
+  maxBatch?: number;
   adapter: ActionAdapter;
 }
 
@@ -100,7 +102,8 @@ export function defineActionType(spec: ActionTypeSpec): ActionType {
       'approverRoles must be a non-empty array of distinct role names',
     );
   }
-  if (!isPositiveInteger(spec.maxBatch)) {
+  const maxBatch = spec.maxBatch ?? DEFAULT_MAX_BATCH;
+  if (!isPositiveInteger(maxBatch)) {
     throw new RegistryError(
       'invalid-action-type',
       `${name}.maxBatch`,
@@ -126,7 +129,7 @@ export function defineActionType(spec: ActionTypeSpec): ActionType {
     ttlMs: spec.ttlMs,
     maxWindowMs: spec.maxWindowMs,
     approverRoles: Object.freeze([...spec.approverRoles]),
-    maxBatch: spec.maxBatch,
+    maxBatch,
     adapter: adapter as ActionAdapter,
   });
 }
