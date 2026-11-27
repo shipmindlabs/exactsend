@@ -11,9 +11,9 @@ rest of the flow refers to that digest.
 ## Status
 
 This phase ships the action digest, the action type registry, proposals that hold the rendered wire
-bytes, the approval decision itself, the adapters that render and send, single-use consumption at
-execution time, in memory or on `node:sqlite`, and reconciliation with the provider before any
-retry.
+bytes, the approval decision itself, batch approvals over listed items, the adapters that render and
+send, single-use consumption at execution time, in memory or on `node:sqlite`, and reconciliation
+with the provider before any retry.
 
 ## Usage
 
@@ -261,9 +261,48 @@ An approver whose kind is `agent` is refused, and no option relaxes that. The pr
 approve their own proposal even while holding an allowed role. A desk takes its clock as
 `new ApprovalDesk(registry, proposals, { now })`, so expiry is testable.
 
+### Batches, and what a batch cannot be
+
+`approveBatch` decides several items at once: one approval per listed item, all of them sharing a
+`batchId` and one reading of the clock.
+
+```ts
+const batch = desk.approveBatch({
+  items: [
+    { proposalId: first.id, revision: 1, digest: firstDigest },
+    { proposalId: second.id, revision: 2, digest: secondDigest },
+  ],
+  approver: { id: 'dana', kind: 'human', roles: ['ops-lead'] },
+});
+
+batch.batchId; // shared by every approval the batch produced
+batch.type; // the one action type the batch approves
+batch.approvals; // one approval per listed item, in the order they were listed
+```
+
+Every single-item rule is applied to every item: its digest has to be the digest of the revision it
+names, the approver has to be a human other than that item's proposer, and the roles have to be the
+type's. A batch is all-or-nothing. A refused item refuses the batch, naming the item index
+alongside the code the single-item rule gave it, and nothing is handed back, so no part of the batch
+was decided:
+
+```ts
+desk.approveBatch({ items: [fresh, stale], approver: dana });
+// ApprovalError: stale-digest at $.items[1].digest
+```
+
+What a batch cannot be is a standing permission. `items` names each proposal, revision and digest:
+there is no selector, no filter and no `all` argument, so the batch covers exactly what the approver
+had in front of them. A proposal created afterwards — a reply that arrives a second later — is not
+in the batch and needs its own approval. A batch above the type's `maxBatch` (10 unless the type
+says otherwise, and an override may only tighten it) is refused rather than truncated, and a batch
+mixing action types is refused too, because each type carries its own TTL, roles and batch size. A
+single `approve` belongs to no batch, so its `batchId` is null.
+
 ### Approval refusals
 
-Refusals throw `ApprovalError` with a `code` and the `path` of the offending value.
+Refusals throw `ApprovalError` with a `code` and the `path` of the offending value. In a batch the
+path is prefixed with the index of the item that was refused.
 
 | code | refused |
 | --- | --- |
@@ -273,6 +312,9 @@ Refusals throw `ApprovalError` with a `code` and the `path` of the offending val
 | `self-approval` | an approver whose id is the proposer |
 | `role-not-allowed` | an approver holding none of the type's `approverRoles` |
 | `stale-digest` | a digest that is not the digest of that revision |
+| `invalid-batch` | `items` that is not a non-empty array of proposal, revision and digest |
+| `batch-too-large` | more items than the type's `maxBatch` |
+| `mixed-action-types` | items that are not all of one action type |
 
 ## Execution
 
