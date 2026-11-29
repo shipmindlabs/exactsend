@@ -33,6 +33,15 @@ export type {
   Principal,
   PrincipalKind,
 } from './approve.ts';
+export { BlockerBook, BlockerError } from './blockers.ts';
+export type {
+  Blocker,
+  BlockerBookOptions,
+  BlockerErrorCode,
+  BlockerRequest,
+  BlockerResolution,
+  OpenBlockers,
+} from './blockers.ts';
 export { actionDigest, canonicalBytes, CanonicalError } from './canonical.ts';
 export type { CanonicalErrorCode } from './canonical.ts';
 export { ExecuteError, executionKeyFor, Executor, SendTimeoutError } from './execute.ts';

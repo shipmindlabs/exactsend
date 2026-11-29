@@ -1,3 +1,4 @@
+import type { OpenBlockers } from './blockers.ts';
 import type { Proposal, ProposalStore, Revision } from './proposal.ts';
 import type { Registry } from './registry.ts';
 
@@ -8,6 +9,7 @@ export type ApprovalErrorCode =
   | 'self-approval'
   | 'role-not-allowed'
   | 'stale-digest'
+  | 'open-blocker'
   | 'invalid-batch'
   | 'batch-too-large'
   | 'mixed-action-types';
@@ -16,13 +18,20 @@ export class ApprovalError extends Error {
   readonly code: ApprovalErrorCode;
   readonly path: string;
   readonly detail: string;
+  readonly blockers: readonly string[];
 
-  constructor(code: ApprovalErrorCode, path: string, detail: string) {
+  constructor(
+    code: ApprovalErrorCode,
+    path: string,
+    detail: string,
+    blockers: readonly string[] = [],
+  ) {
     super(`${path}: ${detail}`);
     this.name = 'ApprovalError';
     this.code = code;
     this.path = path;
     this.detail = detail;
+    this.blockers = Object.freeze([...blockers]);
   }
 }
 
@@ -70,21 +79,20 @@ export interface BatchApproval {
 
 export interface ApprovalDeskOptions {
   readonly now?: () => number;
+  readonly blockers?: OpenBlockers;
 }
 
 export class ApprovalDesk {
   readonly #registry: Registry;
   readonly #proposals: ProposalStore;
   readonly #now: () => number;
+  readonly #blockers: OpenBlockers | undefined;
 
-  constructor(
-    registry: Registry,
-    proposals: ProposalStore,
-    options: ApprovalDeskOptions = {},
-  ) {
+  constructor(registry: Registry, proposals: ProposalStore, options: ApprovalDeskOptions = {}) {
     this.#registry = registry;
     this.#proposals = proposals;
     this.#now = options.now ?? (() => Date.now());
+    this.#blockers = options.blockers;
   }
 
   approve(request: ApprovalRequest): Approval {
@@ -172,6 +180,18 @@ export class ApprovalDesk {
       );
     }
 
+    // Read when the decision is made, not when the draft was: a blocker opened while the
+    // approver was reading still refuses the approval.
+    const open = this.#blockers?.openIds(proposal.id) ?? [];
+    if (open.length > 0) {
+      throw new ApprovalError(
+        'open-blocker',
+        '$.proposalId',
+        `this draft has open blockers only a human can resolve: ${open.join(', ')}`,
+        open,
+      );
+    }
+
     return Object.freeze({
       proposalId: proposal.id,
       revision: revision.number,
@@ -189,7 +209,7 @@ export class ApprovalDesk {
 function atItem(error: ApprovalError, index: number): ApprovalError {
   const base = `$.items[${String(index)}]`;
   const path = error.path.startsWith('$.') ? `${base}${error.path.slice(1)}` : base;
-  return new ApprovalError(error.code, path, error.detail);
+  return new ApprovalError(error.code, path, error.detail, error.blockers);
 }
 
 function findRevision(proposal: Proposal, number: number): Revision {

@@ -1,4 +1,5 @@
 import type { ProviderStatus, RegisteredAdapter } from './adapters/types.ts';
+import type { OpenBlockers } from './blockers.ts';
 import type { Proposal, ProposalStore, Revision } from './proposal.ts';
 import type { ActionAdapter, Registry } from './registry.ts';
 import type { ApprovalStore, DispatchResult, ExecutionRecord } from './store/port.ts';
@@ -18,6 +19,7 @@ const TIMEOUT_CODES: ReadonlySet<string> = new Set([
 export type ExecuteErrorCode =
   | 'approval-expired'
   | 'outside-window'
+  | 'open-blocker'
   | 'render-drift'
   | 'already-consumed'
   | 'unknown-revision'
@@ -27,12 +29,19 @@ export type ExecuteErrorCode =
 export class ExecuteError extends Error {
   readonly code: ExecuteErrorCode;
   readonly path: string;
+  readonly blockers: readonly string[];
 
-  constructor(code: ExecuteErrorCode, path: string, detail: string) {
+  constructor(
+    code: ExecuteErrorCode,
+    path: string,
+    detail: string,
+    blockers: readonly string[] = [],
+  ) {
     super(`${path}: ${detail}`);
     this.name = 'ExecuteError';
     this.code = code;
     this.path = path;
+    this.blockers = Object.freeze([...blockers]);
   }
 }
 
@@ -47,6 +56,7 @@ export class SendTimeoutError extends Error {
 
 export interface ExecutorOptions {
   readonly now?: () => number;
+  readonly blockers?: OpenBlockers;
 }
 
 // Derived from the approval, never drawn at random: an execution that crashed between the
@@ -65,6 +75,7 @@ export class Executor {
   readonly #proposals: ProposalStore;
   readonly #store: ApprovalStore;
   readonly #now: () => number;
+  readonly #blockers: OpenBlockers | undefined;
 
   constructor(
     registry: Registry,
@@ -76,6 +87,7 @@ export class Executor {
     this.#proposals = proposals;
     this.#store = store;
     this.#now = options.now ?? (() => Date.now());
+    this.#blockers = options.blockers;
   }
 
   async execute(approvalId: string): Promise<ExecutionRecord> {
@@ -97,6 +109,18 @@ export class Executor {
         'outside-window',
         approvalId,
         'the clock is outside the window the approver saw on this revision',
+      );
+    }
+
+    // Read again here, not only at the desk: a blocker opened after the approval and before
+    // the send refuses the execution with the approval still unspent.
+    const open = this.#blockers?.openIds(proposal.id) ?? [];
+    if (open.length > 0) {
+      throw new ExecuteError(
+        'open-blocker',
+        approvalId,
+        `this draft has open blockers only a human can resolve: ${open.join(', ')}`,
+        open,
       );
     }
 
