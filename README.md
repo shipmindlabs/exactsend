@@ -12,8 +12,9 @@ rest of the flow refers to that digest.
 
 This phase ships the action digest, the action type registry, proposals that hold the rendered wire
 bytes, the approval decision itself, batch approvals over listed items, the adapters that render and
-send, single-use consumption at execution time, in memory or on `node:sqlite`, and reconciliation
-with the provider before any retry.
+send, blockers that hold a draft until a named human clears them, single-use consumption at
+execution time, in memory or on `node:sqlite`, and reconciliation with the provider before any
+retry.
 
 ## Usage
 
@@ -312,14 +313,72 @@ path is prefixed with the index of the item that was refused.
 | `self-approval` | an approver whose id is the proposer |
 | `role-not-allowed` | an approver holding none of the type's `approverRoles` |
 | `stale-digest` | a digest that is not the digest of that revision |
+| `open-blocker` | a draft with a blocker no human has resolved |
 | `invalid-batch` | `items` that is not a non-empty array of proposal, revision and digest |
 | `batch-too-large` | more items than the type's `maxBatch` |
 | `mixed-action-types` | items that are not all of one action type |
 
+## Blockers
+
+A blocker is an open question on a draft. While one is open the draft is not approvable and not
+sendable, and a named human is the only one who can clear it.
+
+```ts
+import { BlockerBook } from 'exactsend';
+
+const blockers = new BlockerBook(proposals);
+const desk = new ApprovalDesk(registry, proposals, { blockers });
+const executor = new Executor(registry, proposals, store, { blockers });
+
+const blocker = blockers.addBlocker(proposal.id, {
+  by: { id: 'assistant-7', kind: 'agent', roles: ['assistant'] },
+  note: 'the total does not match the ledger',
+});
+
+blockers.openIds(proposal.id); // [blocker.id]
+blockers.resolveBlocker(blocker.id, { by: { id: 'dana', kind: 'human', roles: ['ops-lead'] } });
+```
+
+Raising one needs no authority: any principal may do it, agents included, because noticing that
+something is wrong is not the same as deciding it is settled. Clearing one does need authority, so
+`resolveBlocker` takes a human principal with a non-empty id and refuses an `agent` with
+`agent-resolver` — the agent that raised a blocker cannot clear its own way through, and no option
+relaxes that. A blocker resolves once, and a second attempt reads as `already-resolved`.
+
+`approve` and `approveBatch` read the open blockers when the decision is made, not when the draft
+was written, so a blocker opened while the approver was reading still refuses the approval with
+`open-blocker`. The refusal names the ids that are open, both in its message and on
+`error.blockers`, so the desk can say what has to be resolved. In a batch it also names the index of
+the blocked item, and nothing is handed back, so no part of the batch was decided.
+
+`execute` reads them again. A blocker opened after the approval and before the send refuses the
+execution with `open-blocker` before anything is consumed: the approval stays unspent, the provider
+is never called, and the same approval still buys its one send once a human has resolved the
+blocker.
+
+A desk or an executor built without `{ blockers }` has no book to read, so nothing is blocked. The
+book takes its clock as `new BlockerBook(proposals, { now })`, and `addBlocker` names a draft that
+exists, so an id no proposal has refuses with `ProposalError: unknown-proposal`.
+
+### Blocker refusals
+
+Refusals throw `BlockerError` with a `code` and the `path` of the offending value.
+
+| code | refused |
+| --- | --- |
+| `invalid-proposal` | a proposalId that is not a non-empty string |
+| `invalid-raiser` | a raiser without an id, a known kind or a list of roles |
+| `invalid-note` | a note that is empty or only whitespace |
+| `unknown-blocker` | an id no blocker has |
+| `invalid-resolver` | a resolver without an id, a known kind or a list of roles |
+| `agent-resolver` | a resolver whose kind is `agent` |
+| `already-resolved` | a blocker a human already resolved |
+
 ## Execution
 
 An approval buys one send. `execute(approvalId)` reads the recorded approval, checks that it has not
-expired and that the clock is inside the approved revision's window, and only then consumes it.
+expired, that the clock is inside the approved revision's window and that no blocker is open, and
+only then consumes it.
 
 Before consuming, it has the adapter render the stored draft again. A template, footer or link
 rewrite that moved since the decision renders to another digest, and that digest was never
@@ -453,6 +512,7 @@ Refusals throw `ExecuteError` with a `code` and the `path` of the offending valu
 | --- | --- |
 | `approval-expired` | an approval whose `expiresAt` has passed |
 | `outside-window` | a clock outside the approved revision's window |
+| `open-blocker` | a draft with a blocker opened before the send |
 | `render-drift` | a draft that no longer renders to the approved digest |
 | `already-consumed` | an approval an execution already spent |
 | `unknown-revision` | an approval naming a revision the proposal does not hold |
