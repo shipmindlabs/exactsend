@@ -81,3 +81,19 @@ export type {
   StoreErrorCode,
 } from './store/port.ts';
 export { SqliteApprovalStore } from './store/sqlite.ts';
+export { DecisionWaiter, WaitError } from './wait.ts';
+export type {
+  ApprovedDecision,
+  DecisionLookup,
+  DecisionWaiterOptions,
+  ParkedWait,
+  PendingDecision,
+  PolledDecision,
+  RejectedDecision,
+  WaitErrorCode,
+  WaitOptions,
+  WaitOutcome,
+  WaitReason,
+  WaitReopening,
+  WaitState,
+} from './wait.ts';
