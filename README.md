@@ -13,8 +13,8 @@ rest of the flow refers to that digest.
 This phase ships the action digest, the action type registry, proposals that hold the rendered wire
 bytes, the approval decision itself, batch approvals over listed items, the adapters that render and
 send, blockers that hold a draft until a named human clears them, single-use consumption at
-execution time, in memory or on `node:sqlite`, and reconciliation with the provider before any
-retry.
+execution time, in memory or on `node:sqlite`, reconciliation with the provider before any retry,
+and a bounded wait that parks an action nobody decided on instead of hanging.
 
 ## Usage
 
@@ -373,6 +373,83 @@ Refusals throw `BlockerError` with a `code` and the `path` of the offending valu
 | `invalid-resolver` | a resolver without an id, a known kind or a list of roles |
 | `agent-resolver` | a resolver whose kind is `agent` |
 | `already-resolved` | a blocker a human already resolved |
+
+## Waiting for a decision
+
+An assistant that proposed something has to wait for a human, and a wait with no end is a queue
+that silently grows. `waitForDecision` is bounded on both sides at once: a deadline in wall-clock
+milliseconds and a cap on how many times the decision is asked for. Both are required, and neither
+has a default.
+
+```ts
+import { DecisionWaiter } from 'exactsend';
+
+let now = Date.now();
+const waiter = new DecisionWaiter(registry, proposals, decisions);
+
+const outcome = await waiter.waitForDecision(proposal.id, {
+  deadlineMs: 5 * 60_000,
+  maxPolls: 60,
+  intervalMs: 5_000,
+  clock: () => now,
+  sleep: async (ms) => {
+    now += ms;
+  },
+});
+
+outcome.state; // 'approved', 'rejected' or 'parked'
+outcome.reason; // 'wait-deadline' or 'poll-cap' when parked, null otherwise
+outcome.polls; // how many times the decision was asked for
+outcome.waitedMs; // what the injected clock says the wait cost
+```
+
+`decisions` is a `DecisionLookup`: one method, `decisionFor(proposalId)`, answering `pending`,
+`approved` or `rejected`. `pending` is the honest answer while nobody has looked at the draft, and
+it never settles a wait. An `approved` answer carries the approval id the rest of the flow executes
+against; a `rejected` one carries who decided and an optional note.
+
+A deadline longer than the type's `ttlMs` is refused with `deadline-over-ttl` rather than accepted.
+An approval is worth nothing longer than its TTL, so a wait that outlives it could only hand back a
+decision the policy no longer backs. `intervalMs` defaults to 1000 ms, and the last sleep is
+shortened to whatever is left of the deadline, so the deadline holds instead of overshooting by up
+to one interval. A decision that arrives on the last allowed poll is returned, not parked: the cap
+is read after the answer, not before it.
+
+Both the clock and the sleep are injected, so a test runs the deadline hit, the cap hit and a
+decision on the last allowed poll without waiting for real time. Left out, they fall back to
+`Date.now` and `setTimeout`.
+
+### Parking, and who reopens it
+
+Either bound running out parks the action instead of returning a pending answer the caller would
+have to interpret. A park keeps the reason it was parked for, the detail naming the bound that ran
+out, the poll count and the waited time, and the proposal is not polled again: a second
+`waitForDecision` on it refuses `already-parked`.
+
+```ts
+waiter.parkedFor(proposal.id); // the open park, or null
+waiter.reopen(proposal.id, { by: { id: 'dana', kind: 'human', roles: ['ops-lead'] } });
+```
+
+Reopening is a human act: a `by` whose kind is `agent` is refused with `agent-reopener`, and no
+option relaxes that. The assistant that ran out of patience does not get to grant itself another
+round of polling. Once a human has reopened it, the proposal can be waited on again under fresh
+bounds. The waiter takes its own clock for the reopening as
+`new DecisionWaiter(registry, proposals, decisions, { now })`.
+
+### Wait refusals
+
+Refusals throw `WaitError` with a `code` and the `path` of the offending value.
+
+| code | refused |
+| --- | --- |
+| `missing-bound` | a wait without `deadlineMs` or without `maxPolls` |
+| `invalid-bound` | a bound or interval that is not a positive integer |
+| `deadline-over-ttl` | a deadline longer than the type's `ttlMs` |
+| `already-parked` | a proposal whose wait is parked and no human has reopened |
+| `not-parked` | reopening a proposal with no open park |
+| `invalid-reopener` | a `by` without an id or without a known kind |
+| `agent-reopener` | a reopener whose kind is `agent` |
 
 ## Execution
 
