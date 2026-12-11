@@ -4,9 +4,71 @@ Human approval for an AI assistant's outbound actions that binds to the exact by
 provider: single-use, time-limited approvals from someone other than the proposer, and
 reconciliation with the provider before any retry.
 
+exactsend does not send anything itself. It holds no connection, no queue and no credentials. It
+decides whether an approved action may be sent, and when the answer is yes it hands the approved
+bytes to the adapter registered for that action type and records what came back. Every refusal is
+a code with a rule behind it, and the tables below list all of them.
+
 An approval is only worth something if it names precisely what was approved. So the first piece is
 the naming: a canonical encoding of a proposed action, and a SHA-256 digest over those bytes. The
 rest of the flow refers to that digest.
+
+## What an approval binds
+
+- **One revision of one proposal, by digest.** The digest submitted with the decision has to be the
+  digest of the revision named, so an edit that lands between reading and deciding is refused
+  instead of carried over.
+- **The rendered bytes, not the draft.** What the adapter produces — template, footer, rewritten
+  links — is part of what was approved. Two renders of the same draft digest the same; a render
+  that moved refuses with `render-drift` before anything is consumed.
+- **One send.** Consumption is a single step that marks the approval spent and writes the execution
+  row with it, so a second `execute` reads `already-consumed`.
+- **A window and a TTL.** Expiry and the revision's window are both checked at execution time, not
+  at decision time.
+- **A named human other than the proposer,** holding a role the action type registered. An approver
+  whose kind is `agent` is refused, and no option relaxes that.
+
+## What it cannot promise
+
+- **Consuming an approval and the provider send are not one transaction.** The approval is marked
+  consumed and the execution row committed first; the provider call happens after that commit and
+  its result is written as a second step. A crash in between leaves the row in `dispatching`, which
+  is the honest state: the bytes may or may not be on the wire. `resume(executionKey)` settles that
+  gap — resending under the same derived execution key when the provider deduplicates, asking the
+  provider first when it does not, and parking the row for a human when neither is possible. It
+  never guesses, because a guess is either a duplicate send or a lost one.
+- **A digest is bytes, not meaning.** Strings are hashed as exact UTF-8 with no Unicode
+  normalization, so `caf\u00e9` and `cafe\u0301` digest differently even though they look alike.
+  Approving one does not approve the other, and nothing here will tell you the two were meant to be
+  the same text.
+- **`sent` is what the provider said, not what a recipient read.** `delivered` is an `unknown` that
+  a later status query confirmed; it is not a read receipt, and `unknown` is an answer a provider is
+  allowed to give.
+- **Identity is the caller's.** A principal arrives as `{ id, kind, roles }` and is taken as given.
+  The rules about humans, proposers and roles are enforced against that input; nobody is
+  authenticated. A caller that fills in `kind: 'human'` for an agent has lied to the desk, and no
+  check here can see it.
+- **There is no adapter for social platforms.** Email and webhooks ship. A platform that carries its
+  own approval semantics, rate limits and deletion rules needs an adapter written where that
+  platform is understood.
+- **It does not decide what to propose.** Whether an action is a good idea is the human's question;
+  exactsend only makes sure the human answered it about these exact bytes.
+
+### Every refusal has a code
+
+Each stage throws its own error class carrying a `code` and the `path` of the offending value, and
+every code it can throw is listed here:
+
+| error | refusals |
+| --- | --- |
+| `CanonicalError` | [what the encoding refuses](#what-it-refuses) |
+| `RegistryError` | [registry refusals](#registry-refusals) |
+| `ProposalError` | [proposal refusals](#proposal-refusals) |
+| `ApprovalError` | [approval refusals](#approval-refusals) |
+| `BlockerError` | [blocker refusals](#blocker-refusals) |
+| `WaitError` | [wait refusals](#wait-refusals) |
+| `ExecuteError` | [execution refusals](#execution-refusals) |
+| `StoreError` | `unknown-approval`, `unknown-execution`, `duplicate-execution-key` |
 
 ## Status
 
@@ -179,7 +241,9 @@ const hook = actionAdapter(
 ```
 
 Only email and webhooks ship here. A platform with its own approval semantics needs its own
-adapter, written where that platform is understood.
+adapter, written where that platform is understood. There is deliberately no social adapter: what
+`sent` means on such a platform, and what happens on a delete or an edit, is a decision for whoever
+runs that account, not a default this library should pick.
 
 ## Proposals
 
@@ -599,6 +663,33 @@ Refusals throw `ExecuteError` with a `code` and the `path` of the offending valu
 The store refuses with `StoreError`: `unknown-approval` for an id it does not hold,
 `unknown-execution` for an unknown execution key, and `duplicate-execution-key` for a key it has
 already written.
+
+## Examples
+
+`examples/` wires exactsend into the two approval flows an assistant usually already has. Neither
+file installs anything: the SDK shapes they touch are declared locally as plain interfaces, so both
+run on Node alone.
+
+```sh
+node examples/ai-sdk-tool-approval.ts
+node examples/openai-agents-interruptions.ts
+```
+
+- `ai-sdk-tool-approval.ts` maps the AI SDK's `approvalId` — which names the question, never the
+  approval — onto the proposal, revision and digest a human decides on, and shows the assistant
+  being refused when it tries to settle its own question.
+- `openai-agents-interruptions.ts` turns each `tool_approval_item` into a proposal, waits under both
+  bounds, executes the one a reviewer approved and parks the one nobody looked at, then shows that
+  only a human reopens that park.
+
+## A note on regulation
+
+An assistant that writes to candidates — sourcing, scheduling, declining — may be part of a system
+falling under Annex III point 4 of the EU AI Act, which covers employment, worker management and
+access to self-employment. Obligations for those systems apply from 2 December 2027. exactsend is a
+library and makes no compliance claim: nothing here establishes that an obligation is met, and
+nothing here is legal advice. What it does is leave a record of which human approved which exact
+bytes, when, and what the provider said afterwards.
 
 ## Development
 
