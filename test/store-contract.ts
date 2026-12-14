@@ -249,6 +249,62 @@ export function storeContract(label: string, open: OpenStore): void {
     assert.deepEqual(await store.executionsFor(record.approvalId), [sent]);
   });
 
+  test(name('an open result keeps settledAt null and holds its blocker'), async (t) => {
+    const store = openFor(t, open);
+    const record = await store.recordApproval(decision);
+    await store.consumeAndRecordIntent(record.approvalId, 'key-1', EXECUTE_AT);
+
+    const unknown = await store.recordDispatchResult('key-1', {
+      state: 'unknown',
+      settledAt: null,
+      failure: 'the provider did not answer within 10s',
+    });
+    assert.equal(unknown.state, 'unknown');
+    assert.equal(unknown.settledAt, null);
+    assert.equal(unknown.providerRef, null);
+    assert.equal(unknown.blocker, null);
+    assert.equal(unknown.failure, 'the provider did not answer within 10s');
+    assert.deepEqual(await store.getExecution('key-1'), unknown);
+
+    const parked = await store.recordDispatchResult('key-1', {
+      state: 'parked',
+      settledAt: null,
+      blocker: 'needs-human',
+      failure: 'the provider did not answer within 10s (email.send answered unknown)',
+    });
+    assert.equal(parked.state, 'parked');
+    assert.equal(parked.blocker, 'needs-human');
+    assert.equal(parked.settledAt, null);
+    assert.equal(parked.startedAt, EXECUTE_AT);
+    assert.deepEqual(await store.getExecution('key-1'), parked);
+    assert.equal((await store.executionsFor(record.approvalId)).length, 1);
+  });
+
+  test(name('a later result replaces the row and clears what it does not name'), async (t) => {
+    const store = openFor(t, open);
+    const record = await store.recordApproval(decision);
+    await store.consumeAndRecordIntent(record.approvalId, 'key-1', EXECUTE_AT);
+    await store.recordDispatchResult('key-1', {
+      state: 'unknown',
+      settledAt: null,
+      failure: 'the provider did not answer within 10s',
+    });
+
+    const delivered = await store.recordDispatchResult('key-1', {
+      state: 'delivered',
+      settledAt: EXECUTE_AT + 9,
+      providerRef: 'provider-ref-1',
+    });
+    assert.equal(delivered.state, 'delivered');
+    assert.equal(delivered.settledAt, EXECUTE_AT + 9);
+    assert.equal(delivered.providerRef, 'provider-ref-1');
+    assert.equal(delivered.failure, null);
+    assert.equal(delivered.blocker, null);
+    assert.equal(delivered.startedAt, EXECUTE_AT);
+    assert.equal(delivered.digest, decision.digest);
+    assert.deepEqual(await store.executionsFor(record.approvalId), [delivered]);
+  });
+
   test(name('unknown ids are refused'), async (t) => {
     const store = openFor(t, open);
     await refusesStore('unknown-approval', () => store.getApproval('missing'));
@@ -259,6 +315,7 @@ export function storeContract(label: string, open: OpenStore): void {
     await refusesStore('unknown-execution', () =>
       store.recordDispatchResult('missing', { state: 'sent', settledAt: EXECUTE_AT }),
     );
+    assert.deepEqual(await store.executionsFor('missing'), []);
   });
 
   test(name('an approval is consumed once and the send recorded after'), async (t) => {
