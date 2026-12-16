@@ -100,6 +100,19 @@ export class MemoryApprovalStore implements ApprovalStore {
     return Object.freeze(rows);
   }
 
+  async openExecutions(startedBefore?: number): Promise<readonly ExecutionRecord[]> {
+    const cutoff = startedBefore ?? Infinity;
+    const rows: ExecutionRecord[] = [];
+    for (const execution of this.#executions.values()) {
+      const open = execution.state === 'dispatching' || execution.state === 'unknown';
+      if (open && execution.startedAt < cutoff) {
+        rows.push(execution);
+      }
+    }
+    rows.sort((a, b) => a.startedAt - b.startedAt);
+    return Object.freeze(rows);
+  }
+
   #approval(approvalId: string): ApprovalRecord {
     const record = this.#approvals.get(approvalId);
     if (record === undefined) {

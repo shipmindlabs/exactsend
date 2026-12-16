@@ -79,6 +79,12 @@ const MIGRATIONS: readonly Migration[] = [
       `CREATE INDEX executions_approval_id ON executions(approval_id)`,
     ],
   },
+  {
+    number: 2,
+    statements: [
+      `CREATE INDEX executions_state_started_at ON executions(state, started_at)`,
+    ],
+  },
 ];
 
 type ApprovalRow = {
@@ -250,6 +256,22 @@ export class SqliteApprovalStore implements ApprovalStore {
     const rows = this.#db
       .prepare('SELECT * FROM executions WHERE approval_id = ? ORDER BY rowid')
       .all(approvalId) as ExecutionRow[];
+    return Object.freeze(rows.map(executionRecord));
+  }
+
+  async openExecutions(startedBefore?: number): Promise<readonly ExecutionRecord[]> {
+    const open = `state IN ('dispatching', 'unknown')`;
+    const rows =
+      startedBefore === undefined
+        ? (this.#db
+            .prepare(`SELECT * FROM executions WHERE ${open} ORDER BY started_at, rowid`)
+            .all() as ExecutionRow[])
+        : (this.#db
+            .prepare(
+              `SELECT * FROM executions WHERE ${open} AND started_at < ?
+               ORDER BY started_at, rowid`,
+            )
+            .all(startedBefore) as ExecutionRow[]);
     return Object.freeze(rows.map(executionRecord));
   }
 }

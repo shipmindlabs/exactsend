@@ -87,4 +87,10 @@ export interface ApprovalStore {
   getExecution(executionKey: string): Promise<ExecutionRecord>;
 
   executionsFor(approvalId: string): Promise<readonly ExecutionRecord[]>;
+
+  // The rows reconciliation is owed, oldest first: a process that crashed holds no execution
+  // keys, so the only place its open sends are named is the store. A dispatching row may be a
+  // provider call that has not come back yet rather than one that never will, so startedBefore
+  // bounds the answer to rows open longer than that call can take.
+  openExecutions(startedBefore?: number): Promise<readonly ExecutionRecord[]>;
 }
