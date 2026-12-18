@@ -24,7 +24,8 @@ export type ExecuteErrorCode =
   | 'already-consumed'
   | 'unknown-revision'
   | 'not-resumable'
-  | 'status-unavailable';
+  | 'status-unavailable'
+  | 'invalid-sweep-bound';
 
 export class ExecuteError extends Error {
   readonly code: ExecuteErrorCode;
@@ -57,6 +58,22 @@ export class SendTimeoutError extends Error {
 export interface ExecutorOptions {
   readonly now?: () => number;
   readonly blockers?: OpenBlockers;
+}
+
+export interface SweepOptions {
+  readonly olderThanMs: number;
+}
+
+// One row and exactly one outcome: either it settled, or a refusal says why it could not.
+export interface SweptExecution {
+  readonly executionKey: string;
+  readonly execution: ExecutionRecord | null;
+  readonly refusal: ExecuteErrorCode | null;
+}
+
+export interface SweepReport {
+  readonly startedBefore: number;
+  readonly swept: readonly SweptExecution[];
 }
 
 // Derived from the approval, never drawn at random: an execution that crashed between the
@@ -220,6 +237,37 @@ export class Executor {
     );
   }
 
+  // The rows reconciliation is owed: a process that crashed holds no execution keys, so the
+  // store is the only place its open sends are named.
+  async resumeOpen(options: SweepOptions): Promise<SweepReport> {
+    const olderThanMs = checkSweepBound(options.olderThanMs);
+    const startedBefore = this.#now() - olderThanMs;
+    const open = await this.#store.openExecutions(startedBefore);
+    const swept: SweptExecution[] = [];
+
+    for (const row of open) {
+      try {
+        const execution = await this.resume(row.executionKey);
+        swept.push(Object.freeze({ executionKey: row.executionKey, execution, refusal: null }));
+      } catch (error) {
+        // One row nobody could settle does not hold up every other open send, so the refusal
+        // is reported against its own key and the sweep carries on.
+        if (!(error instanceof ExecuteError)) {
+          throw error;
+        }
+        swept.push(
+          Object.freeze({
+            executionKey: row.executionKey,
+            execution: null,
+            refusal: error.code,
+          }),
+        );
+      }
+    }
+
+    return Object.freeze({ startedBefore, swept: Object.freeze(swept) });
+  }
+
   async #dispatch(
     adapter: ActionAdapter,
     proposal: Proposal,
@@ -277,6 +325,19 @@ function isTimeout(error: unknown): boolean {
     return true;
   }
   return typeof shape.code === 'string' && TIMEOUT_CODES.has(shape.code);
+}
+
+// No default: a dispatching row younger than one provider call may be a send that has not come
+// back yet, and resuming it would be the duplicate the key exists to prevent.
+function checkSweepBound(value: unknown): number {
+  if (!Number.isSafeInteger(value) || (value as number) < 1) {
+    throw new ExecuteError(
+      'invalid-sweep-bound',
+      '$.olderThanMs',
+      'olderThanMs must be a positive integer number of milliseconds, and there is no default',
+    );
+  }
+  return value as number;
 }
 
 function message(error: unknown): string {

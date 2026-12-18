@@ -75,8 +75,9 @@ every code it can throw is listed here:
 This phase ships the action digest, the action type registry, proposals that hold the rendered wire
 bytes, the approval decision itself, batch approvals over listed items, the adapters that render and
 send, blockers that hold a draft until a named human clears them, single-use consumption at
-execution time, in memory or on `node:sqlite`, reconciliation with the provider before any retry,
-and a bounded wait that parks an action nobody decided on instead of hanging.
+execution time, in memory or on `node:sqlite`, reconciliation with the provider before any retry, a
+sweep over the executions a crash left open, and a bounded wait that parks an action nobody decided
+on instead of hanging.
 
 ## Usage
 
@@ -620,6 +621,30 @@ A parked row carries `blocker: 'needs-human'` and the original timeout message a
 it was parked. It is settled as far as `resume` is concerned: asking again refuses `not-resumable`,
 which is also what a `sent`, `failed` or `delivered` row answers.
 
+### The rows a crash left open
+
+A process that crashed holds no execution keys, so the only place its open sends are named is the
+store. `resumeOpen` reads them, oldest first, and resumes each one exactly as `resume` would:
+
+```ts
+const report = await executor.resumeOpen({ olderThanMs: 5 * 60_000 });
+
+report.startedBefore; // the cutoff the rows were read against
+report.swept; // one entry per row, in the order they were read
+```
+
+`olderThanMs` is required and has no default. A `dispatching` row younger than one provider call may
+be a send that has not come back yet rather than one that never will, so a sweep over everything
+open could resume a call still in flight — the duplicate the execution key exists to prevent. The
+cutoff is read from the executor's clock, and a bound that is not a positive integer is refused with
+`invalid-sweep-bound`.
+
+Each entry names one row and exactly one outcome: `execution` holds what the row settled to and
+`refusal` is null, or `refusal` holds the code that refused it and `execution` is null. A row the
+provider could not be asked about refuses with `status-unavailable` and stays `unknown`, and the
+sweep carries on to the next row, so one provider that cannot be reached does not hold up every
+other open send. Only an `ExecuteError` is read that way; anything else ends the sweep.
+
 ### Stores
 
 `ApprovalStore` is a port with two implementations, and one contract suite holds both to the same
@@ -659,6 +684,7 @@ Refusals throw `ExecuteError` with a `code` and the `path` of the offending valu
 | `unknown-revision` | an approval naming a revision the proposal does not hold |
 | `not-resumable` | an execution that is settled or parked, so nothing is left to resolve |
 | `status-unavailable` | a provider that could not be asked, leaving the row `unknown` |
+| `invalid-sweep-bound` | a sweep whose `olderThanMs` is not a positive integer |
 
 The store refuses with `StoreError`: `unknown-approval` for an id it does not hold,
 `unknown-execution` for an unknown execution key, and `duplicate-execution-key` for a key it has

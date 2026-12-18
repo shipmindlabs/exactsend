@@ -45,7 +45,13 @@ export type {
 export { actionDigest, canonicalBytes, CanonicalError } from './canonical.ts';
 export type { CanonicalErrorCode } from './canonical.ts';
 export { ExecuteError, executionKeyFor, Executor, SendTimeoutError } from './execute.ts';
-export type { ExecuteErrorCode, ExecutorOptions } from './execute.ts';
+export type {
+  ExecuteErrorCode,
+  ExecutorOptions,
+  SweepOptions,
+  SweepReport,
+  SweptExecution,
+} from './execute.ts';
 export { ProposalError, ProposalStore } from './proposal.ts';
 export type {
   ActionRenderer,
