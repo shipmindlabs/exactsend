@@ -8,6 +8,7 @@ export type ApprovalErrorCode =
   | 'agent-approver'
   | 'self-approval'
   | 'role-not-allowed'
+  | 'superseded-revision'
   | 'stale-digest'
   | 'open-blocker'
   | 'invalid-batch'
@@ -170,6 +171,14 @@ export class ApprovalDesk {
         'role-not-allowed',
         '$.approver.roles',
         `none of these roles approves ${proposal.type}`,
+      );
+    }
+    const latest = this.#proposals.latestRevision(proposal.id).number;
+    if (revision.number !== latest) {
+      throw new ApprovalError(
+        'superseded-revision',
+        `${proposal.id}#${String(revision.number)}`,
+        `revision ${String(latest)} replaced this one, so it can no longer be approved`,
       );
     }
     if (item.digest !== revision.digest) {
