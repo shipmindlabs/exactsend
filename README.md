@@ -377,6 +377,7 @@ path is prefixed with the index of the item that was refused.
 | `agent-approver` | an approver whose kind is `agent` |
 | `self-approval` | an approver whose id is the proposer |
 | `role-not-allowed` | an approver holding none of the type's `approverRoles` |
+| `superseded-revision` | a revision an edit or a reschedule has replaced |
 | `stale-digest` | a digest that is not the digest of that revision |
 | `open-blocker` | a draft with a blocker no human has resolved |
 | `invalid-batch` | `items` that is not a non-empty array of proposal, revision and digest |
@@ -527,6 +528,11 @@ rewrite that moved since the decision renders to another digest, and that digest
 approved, so `execute` refuses `render-drift`, the provider is never called and the approval stays
 unspent. When the render still reproduces the approved digest, the bytes stored with the revision go
 out — not the ones just rendered, which are the same bytes only as long as nothing drifted.
+
+An `edit` or `reschedule` after the approval refuses the send with `superseded-revision`, again with
+the approval unspent and the provider never called: the proposer replaced those bytes, so the new
+revision needs its own approval. `resume` does not apply that rule, because a row that is already
+dispatching may be on the wire and still has to be settled.
 
 `ApprovalStore.consumeAndRecordIntent(approvalId, executionKey, now)` is the single step that makes
 the send legitimate: it marks the approval consumed only where it was not already consumed, and
@@ -680,6 +686,7 @@ Refusals throw `ExecuteError` with a `code` and the `path` of the offending valu
 | `outside-window` | a clock outside the approved revision's window |
 | `open-blocker` | a draft with a blocker opened before the send |
 | `render-drift` | a draft that no longer renders to the approved digest |
+| `superseded-revision` | an approval of a revision an edit or a reschedule has since replaced |
 | `already-consumed` | an approval an execution already spent |
 | `unknown-revision` | an approval naming a revision the proposal does not hold |
 | `not-resumable` | an execution that is settled or parked, so nothing is left to resolve |

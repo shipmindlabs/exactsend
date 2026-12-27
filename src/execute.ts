@@ -21,6 +21,7 @@ export type ExecuteErrorCode =
   | 'outside-window'
   | 'open-blocker'
   | 'render-drift'
+  | 'superseded-revision'
   | 'already-consumed'
   | 'unknown-revision'
   | 'not-resumable'
@@ -152,11 +153,20 @@ export class Executor {
       );
     }
 
-    const intent = await this.#store.consumeAndRecordIntent(
-      approvalId,
-      await executionKeyFor(approvalId),
-      now,
-    );
+    const executionKey = await executionKeyFor(approvalId);
+
+    // Read after the last await before consuming, so an edit that landed while the draft was
+    // rendering still refuses the send.
+    const latest = this.#proposals.latestRevision(proposal.id).number;
+    if (latest > approval.revision) {
+      throw new ExecuteError(
+        'superseded-revision',
+        approvalId,
+        `revision ${String(latest)} replaced the approved revision ${String(approval.revision)}, so nothing was sent`,
+      );
+    }
+
+    const intent = await this.#store.consumeAndRecordIntent(approvalId, executionKey, now);
     if (intent === null) {
       throw new ExecuteError(
         'already-consumed',

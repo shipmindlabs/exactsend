@@ -7,7 +7,11 @@ import {
   ApprovalError,
   defineActionType,
   emailAdapter,
+  ExecuteError,
+  executionKeyFor,
+  Executor,
   FakeEmailProvider,
+  MemoryApprovalStore,
   ProposalStore,
   Registry,
   type BatchItem,
@@ -16,10 +20,12 @@ import {
 
 const PROPOSED_AT = 1_700_000_000_000;
 const DECIDED_AT = PROPOSED_AT + 2 * 60_000;
+const EXECUTE_AT = PROPOSED_AT + 3 * 60_000;
 
 const opsLead: Principal = { id: 'dana', kind: 'human', roles: ['ops-lead'] };
 
 function harness() {
+  const provider = new FakeEmailProvider();
   const registry = new Registry([
     defineActionType({
       name: 'email.send',
@@ -28,15 +34,19 @@ function harness() {
       maxWindowMs: 60 * 60_000,
       approverRoles: ['ops-lead'],
       maxBatch: 5,
-      adapter: actionAdapter(emailAdapter({ provider: new FakeEmailProvider() })),
+      adapter: actionAdapter(emailAdapter({ provider })),
     }),
   ]);
   const proposals = new ProposalStore(registry, { now: () => PROPOSED_AT });
   const desk = new ApprovalDesk(registry, proposals, { now: () => DECIDED_AT });
+  const store = new MemoryApprovalStore();
 
   return {
+    provider,
     proposals,
     desk,
+    store,
+    executor: new Executor(registry, proposals, store, { now: () => EXECUTE_AT }),
     propose: async (subject: string): Promise<BatchItem> => {
       const proposal = await proposals.propose({
         type: 'email.send',
@@ -46,6 +56,10 @@ function harness() {
         proposer: 'assistant-7',
       });
       return latestItem(proposals, proposal.id);
+    },
+    recordApprovalOf: async (item: BatchItem): Promise<string> => {
+      const record = await store.recordApproval(desk.approve({ ...item, approver: opsLead }));
+      return record.approvalId;
     },
   };
 }
@@ -62,6 +76,18 @@ function refusesSuperseded(path: string, run: () => unknown): void {
     assert.equal(error.path, path);
     return true;
   });
+}
+
+async function refusesToSend(executor: Executor, approvalId: string): Promise<void> {
+  await assert.rejects(
+    () => executor.execute(approvalId),
+    (error: unknown) => {
+      assert.ok(error instanceof ExecuteError);
+      assert.equal(error.code, 'superseded-revision');
+      assert.equal(error.path, approvalId);
+      return true;
+    },
+  );
 }
 
 test('a revision an edit replaced cannot be approved with its own digest', async () => {
@@ -105,4 +131,54 @@ test('a batch names the item whose revision was superseded', async () => {
   refusesSuperseded('$.items[1]', () =>
     desk.approveBatch({ items: [fresh, replaced], approver: opsLead }),
   );
+});
+
+test('an edit after the approval refuses the send and leaves the approval unspent', async () => {
+  const { provider, proposals, store, executor, propose, recordApprovalOf } = harness();
+  const first = await propose('Invoice 41');
+  const approvalId = await recordApprovalOf(first);
+  await proposals.edit(first.proposalId, { subject: 'Invoice 42' });
+
+  await refusesToSend(executor, approvalId);
+
+  assert.equal((await store.getApproval(approvalId)).consumedAt, null);
+  assert.deepEqual(await store.executionsFor(approvalId), []);
+  assert.equal(provider.delivered.length, 0);
+
+  const current = latestItem(proposals, first.proposalId);
+  const execution = await executor.execute(await recordApprovalOf(current));
+  assert.equal(execution.state, 'sent');
+  assert.equal(execution.digest, current.digest);
+  assert.equal(provider.delivered.length, 1);
+});
+
+test('a reschedule after the approval refuses the send too', async () => {
+  const { provider, proposals, store, executor, propose, recordApprovalOf } = harness();
+  const first = await propose('Invoice 41');
+  const approvalId = await recordApprovalOf(first);
+  await proposals.reschedule(first.proposalId, {
+    notBefore: PROPOSED_AT,
+    notAfter: PROPOSED_AT + 30 * 60_000,
+  });
+
+  await refusesToSend(executor, approvalId);
+
+  assert.equal((await store.getApproval(approvalId)).consumedAt, null);
+  assert.equal(provider.delivered.length, 0);
+});
+
+test('a row already dispatching is still resumed after an edit', async () => {
+  const { provider, proposals, store, executor, propose, recordApprovalOf } = harness();
+  const first = await propose('Invoice 41');
+  const approved = proposals.latestRevision(first.proposalId);
+  const approvalId = await recordApprovalOf(first);
+  const executionKey = await executionKeyFor(approvalId);
+  await store.consumeAndRecordIntent(approvalId, executionKey, EXECUTE_AT);
+  await proposals.edit(first.proposalId, { subject: 'Invoice 42' });
+
+  const resumed = await executor.resume(executionKey);
+
+  assert.equal(resumed.state, 'sent');
+  assert.equal(provider.delivered.length, 1);
+  assert.deepEqual(provider.delivered[0]?.bytes, approved.payload);
 });
