@@ -218,6 +218,43 @@ export function storeContract(label: string, open: OpenStore): void {
     await refusesStore('unknown-execution', () => store.getExecution('key-2'));
   });
 
+  test(name('a second approval of a consumed revision is left unconsumed'), async (t) => {
+    const store = openFor(t, open);
+    const first = await store.recordApproval(decision);
+    const second = await store.recordApproval({ ...decision, approver: 'erin' });
+    assert.ok(await store.consumeAndRecordIntent(first.approvalId, 'key-1', EXECUTE_AT));
+
+    assert.equal(
+      await store.consumeAndRecordIntent(second.approvalId, 'key-2', EXECUTE_AT + 1),
+      null,
+    );
+    assert.deepEqual(await store.getApproval(second.approvalId), second);
+    assert.equal(second.consumedAt, null);
+    assert.deepEqual(await store.executionsFor(second.approvalId), []);
+    await refusesStore('unknown-execution', () => store.getExecution('key-2'));
+  });
+
+  test(name('an approval of another revision is consumed on its own'), async (t) => {
+    const store = openFor(t, open);
+    const first = await store.recordApproval(decision);
+    const edited = await store.recordApproval({
+      ...decision,
+      revision: 2,
+      digest: 'b'.repeat(64),
+    });
+    assert.ok(await store.consumeAndRecordIntent(first.approvalId, 'key-1', EXECUTE_AT));
+
+    const intent = await store.consumeAndRecordIntent(
+      edited.approvalId,
+      'key-2',
+      EXECUTE_AT + 1,
+    );
+    assert.ok(intent);
+    assert.equal(intent.approvalId, edited.approvalId);
+    assert.equal(intent.digest, edited.digest);
+    assert.equal((await store.getApproval(edited.approvalId)).consumedAt, EXECUTE_AT + 1);
+  });
+
   test(name('a repeated execution key is refused and consumes nothing'), async (t) => {
     const store = openFor(t, open);
     const first = await store.recordApproval(decision);
@@ -383,6 +420,39 @@ export function storeContract(label: string, open: OpenStore): void {
     assert.equal(sends.length, 1);
     assert.equal(sent[0]?.value.state, 'sent');
     assert.equal((await store.executionsFor(approval.approvalId)).length, 1);
+  });
+
+  test(name('two approvals of one revision executed at once give one send'), async (t) => {
+    const store = openFor(t, open);
+    const { approval, sends, executorFor } = await scenario();
+    const first = await store.recordApproval(approval);
+    const second = await store.recordApproval({ ...approval, approver: 'erin' });
+    const executor = executorFor(store);
+
+    const outcomes = await Promise.allSettled([
+      executor.execute(first.approvalId),
+      executor.execute(second.approvalId),
+    ]);
+    const sent = outcomes.filter(
+      (outcome): outcome is PromiseFulfilledResult<ExecutionRecord> =>
+        outcome.status === 'fulfilled',
+    );
+    const refused = outcomes.filter(
+      (outcome): outcome is PromiseRejectedResult => outcome.status === 'rejected',
+    );
+
+    assert.equal(sent.length, 1);
+    assert.equal(refused.length, 1);
+    const reason: unknown = refused[0]?.reason;
+    assert.ok(reason instanceof ExecuteError);
+    assert.equal(reason.code, 'revision-already-sent');
+
+    assert.equal(sends.length, 1);
+    assert.equal(sent[0]?.value.state, 'sent');
+    // The refusal names the approval it was asked to spend, and that one is still unspent.
+    assert.notEqual(reason.path, sent[0]?.value.approvalId);
+    assert.equal((await store.getApproval(reason.path)).consumedAt, null);
+    assert.deepEqual(await store.executionsFor(reason.path), []);
   });
 
   test(name('a second execute after a completed one sends nothing'), async (t) => {

@@ -23,6 +23,7 @@ export type ExecuteErrorCode =
   | 'render-drift'
   | 'superseded-revision'
   | 'already-consumed'
+  | 'revision-already-sent'
   | 'unknown-revision'
   | 'not-resumable'
   | 'status-unavailable'
@@ -168,6 +169,16 @@ export class Executor {
 
     const intent = await this.#store.consumeAndRecordIntent(approvalId, executionKey, now);
     if (intent === null) {
+      // The store refuses both cases the same way, and only the approval itself tells them
+      // apart: one still unspent was refused because another approval spent the revision.
+      const refused = await this.#store.getApproval(approvalId);
+      if (refused.consumedAt === null) {
+        throw new ExecuteError(
+          'revision-already-sent',
+          approvalId,
+          `another approval of revision ${String(approval.revision)} already used its single send, so nothing was sent`,
+        );
+      }
       throw new ExecuteError(
         'already-consumed',
         approvalId,

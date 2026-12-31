@@ -69,10 +69,12 @@ export interface ApprovalStore {
   getApproval(approvalId: string): Promise<ApprovalRecord>;
 
   // One step: the approval is marked consumed only where it was not consumed, and the
-  // dispatching execution row is written with it. A null return means no row changed, so
-  // the approval was already spent and nothing may be sent. Consumption is read before the
-  // execution key, so a second attempt under the derived key reads as already consumed
-  // rather than as a clash with its own first attempt.
+  // dispatching execution row is written with it. A null return means no row changed and
+  // nothing may be sent: either the approval was already spent, or another approval with the
+  // same proposalId and revision was, because one revision buys one send however many people
+  // approved it. In the second case this approval stays unconsumed. The approval's own
+  // consumption is read before the execution key, so a second attempt under the derived key
+  // reads as already consumed rather than as a clash with its own first attempt.
   consumeAndRecordIntent(
     approvalId: string,
     executionKey: string,

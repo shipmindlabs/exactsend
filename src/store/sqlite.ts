@@ -168,7 +168,8 @@ export class SqliteApprovalStore implements ApprovalStore {
   ): Promise<ExecutionRecord | null> {
     const approval = await this.getApproval(approvalId);
     // BEGIN IMMEDIATE takes the write lock before the first read, so no other connection
-    // can claim this execution key or this approval between the check and the insert.
+    // can claim this execution key, this approval or another approval of the same revision
+    // between the checks and the insert.
     const claimed = transaction(this.#db, () => {
       // Consumption is read first: the key is derived from the approval, so a second
       // attempt carries the key of the first one and has to read as already consumed.
@@ -187,6 +188,16 @@ export class SqliteApprovalStore implements ApprovalStore {
           executionKey,
           'an execution with this key is already recorded',
         );
+      }
+      const revisionConsumed = this.#db
+        .prepare(
+          `SELECT 1 FROM approvals
+           WHERE proposal_id = ? AND revision = ? AND consumed_at IS NOT NULL
+           LIMIT 1`,
+        )
+        .get(approval.proposalId, approval.revision);
+      if (revisionConsumed !== undefined) {
+        return false;
       }
       const consumed = this.#db
         .prepare(

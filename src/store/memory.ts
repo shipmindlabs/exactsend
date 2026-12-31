@@ -49,6 +49,9 @@ export class MemoryApprovalStore implements ApprovalStore {
         'an execution with this key is already recorded',
       );
     }
+    if (this.#revisionConsumed(approval.proposalId, approval.revision)) {
+      return null;
+    }
 
     const execution: ExecutionRecord = Object.freeze({
       executionKey,
@@ -111,6 +114,19 @@ export class MemoryApprovalStore implements ApprovalStore {
     }
     rows.sort((a, b) => a.startedAt - b.startedAt);
     return Object.freeze(rows);
+  }
+
+  #revisionConsumed(proposalId: string, revision: number): boolean {
+    for (const record of this.#approvals.values()) {
+      if (
+        record.proposalId === proposalId &&
+        record.revision === revision &&
+        record.consumedAt !== null
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   #approval(approvalId: string): ApprovalRecord {
