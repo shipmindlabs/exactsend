@@ -22,7 +22,8 @@ rest of the flow refers to that digest.
   links — is part of what was approved. Two renders of the same draft digest the same; a render
   that moved refuses with `render-drift` before anything is consumed.
 - **One send.** Consumption is a single step that marks the approval spent and writes the execution
-  row with it, so a second `execute` reads `already-consumed`.
+  row with it, so a second `execute` reads `already-consumed`. A second approval of the same
+  revision does not buy a second send: it reads `revision-already-sent`.
 - **A window and a TTL.** Expiry and the revision's window are both checked at execution time, not
   at decision time.
 - **A named human other than the proposer,** holding a role the action type registered. An approver
@@ -536,9 +537,13 @@ dispatching may be on the wire and still has to be settled.
 
 `ApprovalStore.consumeAndRecordIntent(approvalId, executionKey, now)` is the single step that makes
 the send legitimate: it marks the approval consumed only where it was not already consumed, and
-writes an execution row in state `dispatching` with it. If no row changed, the approval was already
-spent, so `execute` refuses `already-consumed` and the provider is never called. Two concurrent
+writes an execution row in state `dispatching` with it. If the approval was already spent, no row
+changes, so `execute` refuses `already-consumed` and the provider is never called. Two concurrent
 calls on one approval therefore give one send and one refusal.
+
+One revision buys one send however many people approved it. When another approval of the same
+proposal and revision was already consumed, no row changes either: `execute` refuses
+`revision-already-sent`, the provider is never called and this approval stays unspent.
 
 ```ts
 import { Executor, MemoryApprovalStore } from 'exactsend';
@@ -674,7 +679,7 @@ Consumption is one `BEGIN IMMEDIATE` transaction: the `UPDATE` that marks the ap
 to change exactly one row, the execution row is inserted with it, and any error rolls the whole
 transaction back. Taking the write lock before the first read is what makes check-then-write safe
 across connections, so two processes on one database file still get one send and one
-`already-consumed`.
+`already-consumed`, or one `revision-already-sent` when each holds its own approval of the revision.
 
 ### Execution refusals
 
@@ -688,6 +693,7 @@ Refusals throw `ExecuteError` with a `code` and the `path` of the offending valu
 | `render-drift` | a draft that no longer renders to the approved digest |
 | `superseded-revision` | an approval of a revision an edit or a reschedule has since replaced |
 | `already-consumed` | an approval an execution already spent |
+| `revision-already-sent` | an unspent approval of a revision another approval already spent |
 | `unknown-revision` | an approval naming a revision the proposal does not hold |
 | `not-resumable` | an execution that is settled or parked, so nothing is left to resolve |
 | `status-unavailable` | a provider that could not be asked, leaving the row `unknown` |
